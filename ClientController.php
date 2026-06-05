@@ -2,163 +2,199 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\ClientExtraDetail;
+use App\Models\DocumentViewsModel;
+use App\Models\DocsModel;
+use App\Models\ShareDocs;
+use App\Models\Sign;
+use App\Models\Survey;
+use App\Models\User;
+use App\Models\UserVerificationDoc;
+use App\Support\AppSupport;
+use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Storage;
+
 class ClientController extends Controller
 {
-
     public function view(Request $request)
     {
-        $company = AppSupport::getCompanyOfAuthUser();
         if (!$request->has('phone')) {
-            return redirect('dashboard')->with('error', 'Invalid Request');;
+            return redirect('dashboard')->with('error', 'Invalid Request');
         }
 
+        $company = AppSupport::getCompanyOfAuthUser();
         $phone = $request->phone;
+        $client = User::where('phone', $phone)->firstOrFail();
 
-        $client = User::where('phone', $phone)->first();
+        $clientId = $client->id;
+        $companyId = $company->id;
 
-        $documentViewsDocs = DocumentViewsModel::where('user_id', $client->id)
-            ->where('sender_id', $company->id)
-            ->where(function ($query) {
-                $query->where('status', '=', 'accepted')
-                    ->orWhere('status', '=', 'survey');
-            })
-            ->with('docsData')
+        $extraDetails = ClientExtraDetail::where('user_id', $clientId)->first();
+        $extraDetailsFields = $extraDetails ? json_decode($extraDetails->additional_fields, true) : [];
+
+        $documentViewsDocs = DocumentViewsModel::select([
+                'id',
+                'user_id',
+                'sender_id',
+                'status',
+                'doc_hash',
+                'created_at',
+                'document_id',
+            ])
+            ->where('user_id', $clientId)
+            ->where('sender_id', $companyId)
+            ->whereIn('status', ['accepted', 'survey'])
+            ->with(['docsData:id,text,archived_at'])
             ->get();
 
-
-        $sentDocuments = DocsModel::where('user_id', $client->id)
-            ->where('sent_by', $company->id)
+        $sentDocuments = DocsModel::select(['id', 'user_id', 'sent_by', 'text', 'doc_token', 'created_at'])
+            ->where('user_id', $clientId)
+            ->where('sent_by', $companyId)
             ->get();
 
-
-        $signedDocuments = Sign::where('user_id', $client->id)
-            ->where('sender_id', $company->id)
+        $signedDocuments = Sign::select(['id', 'user_id', 'sender_id', 'name', 'hash', 'created_at'])
+            ->where('user_id', $clientId)
+            ->where('sender_id', $companyId)
             ->get();
 
-        $sharedDocuments = ShareDocs::where('user_id', $client->id)
-            ->where('business_id', $company->id)
-            ->with('docsData')
+        $sharedDocuments = ShareDocs::select(['id', 'user_id', 'business_id', 'document_id', 'created_at'])
+            ->where('user_id', $clientId)
+            ->where('business_id', $companyId)
+            ->with(['docsData:id,text'])
             ->get();
 
-        $verificationDocs = UserVerificationDoc::where('user_id', $client->id)
-            ->where('completion_id', '<>', null)
-            ->select(['id', 'id_path', 'selfie_path', 'verification_date', 'created_at', 'completion_id', 'user_id', 'is_verified'])
+        $verificationDocs = UserVerificationDoc::select([
+                'id',
+                'id_path',
+                'selfie_path',
+                'verification_date',
+                'created_at',
+                'completion_id',
+                'user_id',
+                'is_verified',
+            ])
+            ->where('user_id', $clientId)
+            ->whereNotNull('completion_id')
             ->get()
             ->groupBy('completion_id');
 
         $documentsA = $documentViewsDocs->map(function ($doc) {
-            if ($doc->status == "survey") {
-                $type = "Survey";
-            } else if ($doc->status == "accepted") {
-                $type = "Requested";
-            }
-            return (object)  [
-                'name' => @$doc->docsData->text,
+            $type = $doc->status === 'survey' ? 'Survey' : 'Requested';
+
+            return (object) [
+                'name' => optional($doc->docsData)->text,
                 'type' => $type,
-                'path' => "document/" . @$doc->doc_hash,
-                'created_at' => @$doc->created_at,
-                'docs_table_id' => @$doc->docsData->id,
-                'archived_at' => @$doc->docsData->archived_at,
-            ];
-        });
-
-        $documentsB = $sentDocuments->map(function ($doc) {
-            return (object) [
-                'docs_table_id' => $doc->id,
-                'name' => $doc->text,
-                'type' => "Sent",
-                'path' => "sent_document/" . $doc->doc_token,
+                'path' => 'document/' . $doc->doc_hash,
                 'created_at' => $doc->created_at,
+                'docs_table_id' => optional($doc->docsData)->id,
+                'archived_at' => optional($doc->docsData)->archived_at,
             ];
         });
 
-        $documentsC = $signedDocuments->map(function ($doc) {
-            return (object) [
-                'name' => $doc->name,
-                'type' => "Signed",
-                'path' => "sign/" . $doc->hash,
-                'created_at' => $doc->created_at,
-                'docs_table_id' => $doc->hash,
-            ];
-        });
+        $documentsB = $sentDocuments->map(fn ($doc) => (object) [
+            'docs_table_id' => $doc->id,
+            'name' => $doc->text,
+            'type' => 'Sent',
+            'path' => 'sent_document/' . $doc->doc_token,
+            'created_at' => $doc->created_at,
+        ]);
 
-        $documentsD = $sharedDocuments->map(function ($doc) {
-            return (object)  [
-                'name' => $doc->docsData->text,
-                'type' => "Shared",
-                'path' => "share_document/" . $doc->id,
-                'created_at' => $doc->created_at,
-                'docs_table_id' => $doc->docsData->id,
-            ];
-        });
+        $documentsC = $signedDocuments->map(fn ($doc) => (object) [
+            'name' => $doc->name,
+            'type' => 'Signed',
+            'path' => 'sign/' . $doc->hash,
+            'created_at' => $doc->created_at,
+            'docs_table_id' => $doc->hash,
+        ]);
 
-        $documentsE = $verificationDocs->map(function ($verificationDoc) {
+        $documentsD = $sharedDocuments->map(fn ($doc) => (object) [
+            'name' => optional($doc->docsData)->text,
+            'type' => 'Shared',
+            'path' => 'share_document/' . $doc->id,
+            'created_at' => $doc->created_at,
+            'docs_table_id' => optional($doc->docsData)->id,
+        ]);
 
-            $idDocument = $verificationDoc->where('id_path', '<>', null)->first();
-            $selfieDocument = $verificationDoc->where('selfie_path', '<>', null)->first();
+        $documentsE = $verificationDocs->map(function ($group) {
+            $idDocument = $group->first(fn ($item) => !empty($item->id_path));
+            $selfieDocument = $group->first(fn ($item) => !empty($item->selfie_path));
 
             $idPath = $idDocument->id_path ?? null;
             $selfiePath = $selfieDocument->selfie_path ?? null;
 
-
-            if ($idPath && $selfiePath) {
-                $extension = pathinfo($idPath, PATHINFO_EXTENSION);
-                $idHash = $extension == 'verime' ? pathinfo(pathinfo($idPath, PATHINFO_FILENAME), PATHINFO_FILENAME) : pathinfo($idPath, PATHINFO_FILENAME);
-
-                $extension = pathinfo($selfiePath, PATHINFO_EXTENSION);
-                $imageHash = $extension == 'verime' ? pathinfo(pathinfo($selfiePath, PATHINFO_FILENAME), PATHINFO_FILENAME) : pathinfo($selfiePath, PATHINFO_FILENAME);
-
-                if (!Storage::disk('temp')->exists("$idHash-$imageHash.pdf")) {
-                    AppSupport::createPDFWithIDandSelfie($idDocument, $selfieDocument, $idHash, $imageHash, $selfieDocument->is_verified);
-                }
-            } else {
+            if (!$idPath || !$selfiePath) {
                 return null;
             }
-            $record = $verificationDoc->first();
+
+            $idHash = self::resolveFileHash($idPath);
+            $imageHash = self::resolveFileHash($selfiePath);
+
+            if (!Storage::disk('temp')->exists("$idHash-$imageHash.pdf")) {
+                AppSupport::createPDFWithIDandSelfie(
+                    $idDocument,
+                    $selfieDocument,
+                    $idHash,
+                    $imageHash,
+                    $selfieDocument->is_verified
+                );
+            }
+
+            $record = $group->first();
+
             return (object) [
                 'name' => 'Verification Doc_' . $record->verification_date,
                 'type' => 'Verification',
-                'path' => "verification/$idHash-$imageHash?user_id={$record->user_id}&completion_id={$record->completion_id}&id_hash={$idHash}&image_hash={$imageHash}",
+                'path' => "verification/$idHash-$imageHash?user_id={$record->user_id}"
+                    . "&completion_id={$record->completion_id}"
+                    . "&id_hash={$idHash}&image_hash={$imageHash}",
                 'is_verified' => (bool) $record->is_verified,
                 'created_at' => $record->created_at,
-                'docs_table_id' => "users/{$record->user_id}/completion_id/{$record->completion_id}/id_hash/{$idHash}/image_hash/{$imageHash}",
+                'docs_table_id' => "users/{$record->user_id}/completion_id/{$record->completion_id}"
+                    . "/id_hash/{$idHash}/image_hash/{$imageHash}",
             ];
         });
 
-        $mergedDocuments = $documentsA->concat($documentsB)->concat($documentsC)->concat($documentsD)->concat($documentsE);
-        $mergedDocuments = $mergedDocuments->unique('docs_table_id');
+        $mergedDocuments = $documentsA
+            ->concat($documentsB)
+            ->concat($documentsC)
+            ->concat($documentsD)
+            ->concat($documentsE->filter())
+            ->unique('docs_table_id')
+            ->values();
 
-        $page = (!empty(@$_GET['page'])) ? $_GET['page'] : 1;
-        $mergedDocuments = $this->paginate_array($mergedDocuments, 8, $page, ['path' => request()->url() . '?phone=' . $phone]);
+        $page = $request->input('page', 1);
+        $mergedDocuments = $this->paginate_array(
+            $mergedDocuments,
+            8,
+            $page,
+            ['path' => $request->url() . '?phone=' . $phone]
+        );
 
-        $query = Survey::select(
-            'surveys.*',
-            'questionsets.title',
-            'questionsets.id as questionSetId',
-            'questionsets.type as questionSetType',
-            'users.first_name',
-            'users.last_name'
-        )
+        $surveyQuery = Survey::select(
+                'surveys.*',
+                'questionsets.title',
+                'questionsets.id as questionSetId',
+                'questionsets.type as questionSetType',
+                'users.first_name',
+                'users.last_name'
+            )
             ->join('questionsets', 'questionsets.id', '=', 'surveys.formId')
             ->join('users', 'users.id', '=', 'surveys.userId')
-            ->where('questionsets.businessId', '=', $company->id)
-            ->where('surveys.userId', '=', $client->id);
+            ->where('questionsets.businessId', $companyId)
+            ->where('surveys.userId', $clientId);
 
-        // Question set filter
-        if ($request->has('question_set') && !empty($request->question_set)) {
-            $query->where('questionsets.title', 'LIKE', '%' . $request->question_set . '%');
+        if ($request->filled('question_set')) {
+            $surveyQuery->where('questionsets.title', 'LIKE', '%' . $request->question_set . '%');
         }
 
-        // Status filter
-        if ($request->has('application_status') && !empty($request->application_status)) {
-            $query->where('surveys.application_status', $request->application_status);
+        if ($request->filled('application_status')) {
+            $surveyQuery->where('surveys.application_status', $request->application_status);
         }
 
-        $surveys = $query->orderBy('surveys.created_at', 'desc')->paginate();
-
-        $extraDetails = ClientExtraDetail::where('user_id', $client->id)->first();
-
-        $extraDetailsFields = $extraDetails ? json_decode($extraDetails->additional_fields, true) : [];
+        $surveys = $surveyQuery->orderByDesc('surveys.created_at')->paginate();
 
         return view('client.info', [
             'phone' => $client->phone,
@@ -169,13 +205,26 @@ class ClientController extends Controller
         ]);
     }
 
-    public function paginate_array($items, $perPage = 8, $page = null, $options = [])
+    private static function resolveFileHash(string $path): string
     {
+        $ext = pathinfo($path, PATHINFO_EXTENSION);
 
+        return $ext === 'verime'
+            ? pathinfo(pathinfo($path, PATHINFO_FILENAME), PATHINFO_FILENAME)
+            : pathinfo($path, PATHINFO_FILENAME);
+    }
+
+    public function paginate_array($items, int $perPage = 8, $page = null, array $options = []): LengthAwarePaginator
+    {
         $page = $page ?: (Paginator::resolveCurrentPage() ?: 1);
-
         $items = $items instanceof Collection ? $items : Collection::make($items);
 
-        return new LengthAwarePaginator($items->forPage($page, $perPage), $items->count(), $perPage, $page, $options);
+        return new LengthAwarePaginator(
+            $items->forPage($page, $perPage),
+            $items->count(),
+            $perPage,
+            $page,
+            $options
+        );
     }
 }
